@@ -10,6 +10,10 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
 import android.media.AudioAttributes
@@ -24,7 +28,12 @@ import android.media.MediaRecorder
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.os.Build
+import android.os.Bundle
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
+import android.os.VibrationEffect
+import android.os.Vibrator
 import android.util.DisplayMetrics
 import android.view.Surface
 import android.view.WindowManager
@@ -33,9 +42,12 @@ import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.sqrt
 
-class ScreenRecordService : Service() {
+class ScreenRecordService : Service(), SensorEventListener {
 
+  private val mainHandler = Handler(Looper.getMainLooper())
   private var mediaProjection: MediaProjection? = null
   private var virtualDisplay: VirtualDisplay? = null
   private var videoEncoder: MediaCodec? = null
@@ -44,26 +56,60 @@ class ScreenRecordService : Service() {
   private var mediaMuxer: MediaMuxer? = null
 
   private val isCapturing = AtomicBoolean(false)
+  private val isPaused = AtomicBoolean(false)
+  private val inCountdown = AtomicBoolean(false)
   private val muxerStarted = AtomicBoolean(false)
   private val muxerLock = Object()
+
+  private var pauseStartedNano: Long = 0L
+  private val totalPausedUs = AtomicLong(0L)
+  private var lastVideoPtsUs: Long = 0L
 
   private var videoTrackIndex = -1
   private var audioTrackIndex = -1
   private var videoDrainThread: Thread? = null
   private var audioCaptureThread: Thread? = null
+  private var countdownThread: Thread? = null
   private var activeOutputFile: File? = null
+
+  private var activeWithMic = false
+  private var hideOverlayDuringRecord = true
+  private var shakeToStopEnabled = false
+  private var sensorManager: SensorManager? = null
+  private var firstShakeHitMs = 0L
+  private var captureBootedAtMs = 0L
 
   override fun onBind(intent: Intent?): IBinder? = null
 
   override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
     when (intent?.action) {
       ACTION_STOP -> {
+        inCountdown.set(false)
         stopCaptureInternal()
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
         return START_NOT_STICKY
       }
+      ACTION_PAUSE -> {
+        pauseCaptureInternal()
+        return START_NOT_STICKY
+      }
+      ACTION_RESUME -> {
+        resumeCaptureInternal()
+        return START_NOT_STICKY
+      }
+      ACTION_TOGGLE_PAUSE -> {
+        if (isPaused.get()) {
+          resumeCaptureInternal()
+        } else {
+          pauseCaptureInternal()
+        }
+        return START_NOT_STICKY
+      }
       ACTION_START -> {
+        if (isCapturing.get() || inCountdown.get()) {
+          return START_NOT_STICKY
+        }
         val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED)
         val resultData: Intent? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
           intent.getParcelableExtra(EXTRA_RESULT_DATA, Intent::class.java)
@@ -76,28 +122,90 @@ class ScreenRecordService : Service() {
         val recordSystemAudio = intent.getBooleanExtra(EXTRA_SYSTEM_AUDIO, true)
         val recordMic = intent.getBooleanExtra(EXTRA_MIC_AUDIO, false)
         val bitrateMbps = intent.getIntExtra(EXTRA_BITRATE_MBPS, 16)
+        val countdownSec = intent.getIntExtra(EXTRA_COUNTDOWN_SEC, 0).coerceIn(0, 10)
+        hideOverlayDuringRecord = intent.getBooleanExtra(EXTRA_HIDE_OVERLAY, true)
+        shakeToStopEnabled = intent.getBooleanExtra(EXTRA_SHAKE_TO_STOP, false)
+        activeWithMic = recordMic
 
         if (resultData == null) {
           stopSelf()
           return START_NOT_STICKY
         }
 
-        promoteToForeground(recordMic)
-        startZeroCopyGpuCapture(
-          resultCode = resultCode,
-          resultData = resultData,
-          fps = fps,
-          resolutionMode = resolution,
-          recordSystemAudio = recordSystemAudio,
-          recordMic = recordMic,
-          bitrateMbps = bitrateMbps
-        )
+        promoteToForeground(recordMic, isPausedState = false, countdownRemaining = countdownSec)
+
+        if (countdownSec > 0) {
+          inCountdown.set(true)
+          countdownThread = Thread({
+            for (rem in countdownSec downTo 1) {
+              if (!inCountdown.get()) return@Thread
+              updateSharedState(
+                isRecording = false,
+                isPaused = false,
+                isCountdown = true,
+                countdownRemaining = rem,
+                startedAtMs = 0L,
+                outputUri = null,
+                fps = fps,
+                width = currentWidth,
+                height = currentHeight
+              )
+              mainHandler.post {
+                FloatingOverlayService.showCountdownBadge(rem)
+                refreshForegroundNotification(isPausedState = false, countdownRemaining = rem)
+              }
+              try {
+                Thread.sleep(1000)
+              } catch (_: InterruptedException) {
+                return@Thread
+              }
+            }
+            if (!inCountdown.getAndSet(false)) return@Thread
+
+            // Hide floating overlay BEFORE starting VirtualDisplay so 0 overlay frames enter video
+            mainHandler.post {
+              FloatingOverlayService.enterActiveRecordingStealth(hideOverlayDuringRecord)
+            }
+            try {
+              Thread.sleep(90)
+            } catch (_: InterruptedException) {}
+
+            startZeroCopyGpuCapture(
+              resultCode = resultCode,
+              resultData = resultData,
+              fps = fps,
+              resolutionMode = resolution,
+              recordSystemAudio = recordSystemAudio,
+              recordMic = recordMic,
+              bitrateMbps = bitrateMbps
+            )
+          }, "RecorduCountdown").apply { start() }
+        } else {
+          // Hide floating overlay BEFORE VirtualDisplay starts so 0 overlay pixels appear in video
+          mainHandler.post {
+            FloatingOverlayService.enterActiveRecordingStealth(hideOverlayDuringRecord)
+          }
+          Thread({
+            try {
+              Thread.sleep(85)
+            } catch (_: InterruptedException) {}
+            startZeroCopyGpuCapture(
+              resultCode = resultCode,
+              resultData = resultData,
+              fps = fps,
+              resolutionMode = resolution,
+              recordSystemAudio = recordSystemAudio,
+              recordMic = recordMic,
+              bitrateMbps = bitrateMbps
+            )
+          }, "RecorduInstantBoot").start()
+        }
       }
     }
     return START_NOT_STICKY
   }
 
-  private fun promoteToForeground(withMic: Boolean) {
+  private fun buildNotification(isPausedState: Boolean, countdownRemaining: Int = 0): Notification {
     val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
       val channel = NotificationChannel(
@@ -107,6 +215,28 @@ class ScreenRecordService : Service() {
       )
       nm.createNotificationChannel(channel)
     }
+
+    val openAppIntent = packageManager.getLaunchIntentForPackage(packageName)?.apply {
+      flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+    }
+    val contentPending = if (openAppIntent != null) {
+      PendingIntent.getActivity(
+        this,
+        100,
+        openAppIntent,
+        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+      )
+    } else null
+
+    val togglePauseIntent = Intent(this, ScreenRecordService::class.java).apply {
+      action = if (isPausedState) ACTION_RESUME else ACTION_PAUSE
+    }
+    val togglePausePending = PendingIntent.getService(
+      this,
+      102,
+      togglePauseIntent,
+      PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+    )
 
     val stopIntent = Intent(this, ScreenRecordService::class.java).apply {
       action = ACTION_STOP
@@ -118,14 +248,41 @@ class ScreenRecordService : Service() {
       PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
     )
 
-    val notification: Notification = NotificationCompat.Builder(this, CHANNEL_ID)
-      .setContentTitle("RECORDu GPU Recording Active")
-      .setContentText("Recording screen via hardware MediaCodec. Tap Stop when done.")
+    val title = when {
+      countdownRemaining > 0 -> "RECORDu Starting in ${countdownRemaining}s..."
+      isPausedState -> "RECORDu Recording Paused"
+      else -> "RECORDu GPU Recording ($currentFps FPS)"
+    }
+    val subtitle = when {
+      countdownRemaining > 0 -> "Switch to your app — overlay auto-hides before capture"
+      isPausedState -> "Tap Resume to continue or Quick Stop to open Studio"
+      else -> "Zero-copy GPU active • Pause or Quick Stop anytime"
+    }
+
+    val builder = NotificationCompat.Builder(this, CHANNEL_ID)
+      .setContentTitle(title)
+      .setContentText(subtitle)
       .setSmallIcon(android.R.drawable.presence_video_online)
       .setOngoing(true)
-      .addAction(android.R.drawable.ic_media_pause, "Stop", stopPending)
-      .build()
+      .setOnlyAlertOnce(true)
 
+    if (contentPending != null) {
+      builder.setContentIntent(contentPending)
+    }
+
+    if (countdownRemaining <= 0) {
+      builder.addAction(
+        if (isPausedState) android.R.drawable.ic_media_play else android.R.drawable.ic_media_pause,
+        if (isPausedState) "Resume" else "Pause",
+        togglePausePending
+      )
+    }
+    builder.addAction(android.R.drawable.ic_menu_close_clear_cancel, "Quick Stop", stopPending)
+    return builder.build()
+  }
+
+  private fun promoteToForeground(withMic: Boolean, isPausedState: Boolean, countdownRemaining: Int = 0) {
+    val notification = buildNotification(isPausedState, countdownRemaining)
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
       var fgType = ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
       if (withMic) {
@@ -141,6 +298,102 @@ class ScreenRecordService : Service() {
     } else {
       startForeground(NOTIFICATION_ID, notification)
     }
+  }
+
+  private fun refreshForegroundNotification(isPausedState: Boolean, countdownRemaining: Int = 0) {
+    val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+    nm.notify(NOTIFICATION_ID, buildNotification(isPausedState, countdownRemaining))
+  }
+
+  private fun pauseCaptureInternal() {
+    if (!isCapturing.get() || isPaused.getAndSet(true)) return
+    pauseStartedNano = System.nanoTime()
+
+    // Detach surface so zero new frames enter MediaCodec while paused (allowing overlay to show!)
+    try {
+      virtualDisplay?.surface = null
+    } catch (_: Exception) {}
+
+    vibratePulse(longArrayOf(0, 35))
+    refreshForegroundNotification(isPausedState = true)
+    updateSharedState(
+      isRecording = true,
+      isPaused = true,
+      isCountdown = false,
+      countdownRemaining = 0,
+      startedAtMs = currentStartedAtMs,
+      outputUri = null,
+      fps = currentFps,
+      width = currentWidth,
+      height = currentHeight
+    )
+
+    mainHandler.post {
+      // Safe to show visible on-screen floating controls while paused (not being recorded!)
+      FloatingOverlayService.showPausedControls()
+      RecorduWidgetProvider.refreshAllWidgets(this)
+    }
+  }
+
+  private fun resumeCaptureInternal() {
+    if (!isCapturing.get() || !isPaused.get()) return
+
+    // Step 1: Hide visual floating pill immediately BEFORE re-attaching VirtualDisplay surface
+    mainHandler.post {
+      FloatingOverlayService.enterActiveRecordingStealth(hideOverlayDuringRecord)
+    }
+
+    Thread({
+      try {
+        Thread.sleep(90)
+      } catch (_: InterruptedException) {}
+
+      if (!isCapturing.get() || !isPaused.get()) return@Thread
+      val pausedDeltaUs = ((System.nanoTime() - pauseStartedNano).coerceAtLeast(0L)) / 1000L
+      totalPausedUs.addAndGet(pausedDeltaUs)
+      totalPausedMsShared = totalPausedUs.get() / 1000L
+
+      try {
+        virtualDisplay?.surface = inputSurface
+        val syncParams = Bundle().apply {
+          putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0)
+        }
+        videoEncoder?.setParameters(syncParams)
+      } catch (_: Exception) {}
+
+      isPaused.set(false)
+      vibratePulse(longArrayOf(0, 25, 40, 25))
+
+      mainHandler.post {
+        refreshForegroundNotification(isPausedState = false)
+        RecorduWidgetProvider.refreshAllWidgets(this)
+      }
+
+      updateSharedState(
+        isRecording = true,
+        isPaused = false,
+        isCountdown = false,
+        countdownRemaining = 0,
+        startedAtMs = currentStartedAtMs,
+        outputUri = null,
+        fps = currentFps,
+        width = currentWidth,
+        height = currentHeight
+      )
+    }, "RecorduResumeGuard").start()
+  }
+
+  private fun vibratePulse(pattern: LongArray) {
+    try {
+      @Suppress("DEPRECATION")
+      val vib = getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator ?: return
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        vib.vibrate(VibrationEffect.createWaveform(pattern, -1))
+      } else {
+        @Suppress("DEPRECATION")
+        vib.vibrate(40)
+      }
+    } catch (_: Exception) {}
   }
 
   private fun resolveDimensions(mode: String): Triple<Int, Int, Int> {
@@ -160,7 +413,6 @@ class ScreenRecordService : Service() {
     val isPortrait = rawH >= rawW
     val scale = minOf(1.0f, targetShortEdge.toFloat() / minOf(rawW, rawH).toFloat())
 
-    // Hardware H.264/HEVC encoders require 16-pixel aligned dimensions for optimal speed
     val alignedW = (((rawW * scale).toInt() / 16) * 16).coerceAtLeast(320)
     val alignedH = (((rawH * scale).toInt() / 16) * 16).coerceAtLeast(320)
     return if (isPortrait) {
@@ -184,7 +436,6 @@ class ScreenRecordService : Service() {
       val projection = mpm.getMediaProjection(resultCode, resultData)
         ?: throw IllegalStateException("Failed to acquire MediaProjection session.")
 
-      // Required on Android 14+ (API 34+) prior to createVirtualDisplay
       projection.registerCallback(object : MediaProjection.Callback() {
         override fun onStop() {
           if (isCapturing.get()) {
@@ -192,7 +443,7 @@ class ScreenRecordService : Service() {
             stopSelf()
           }
         }
-      }, null)
+      }, mainHandler)
       mediaProjection = projection
 
       val (width, height, dpi) = resolveDimensions(resolutionMode)
@@ -203,7 +454,6 @@ class ScreenRecordService : Service() {
       val muxer = MediaMuxer(outFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
       mediaMuxer = muxer
 
-      // Configure hardware surface video encoder (Zero-copy GPU Surface -> MediaCodec)
       val videoFormat = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
         setInteger(
           MediaFormat.KEY_COLOR_FORMAT,
@@ -221,6 +471,10 @@ class ScreenRecordService : Service() {
 
       videoEncoder = vEncoder
       inputSurface = surface
+      isPaused.set(false)
+      totalPausedUs.set(0L)
+      totalPausedMsShared = 0L
+      lastVideoPtsUs = 0L
 
       val shouldCaptureAudio = recordSystemAudio || recordMic
       if (shouldCaptureAudio) {
@@ -252,8 +506,19 @@ class ScreenRecordService : Service() {
 
       isCapturing.set(true)
       val startTimeMs = System.currentTimeMillis()
+      captureBootedAtMs = startTimeMs
+
+      mainHandler.post {
+        refreshForegroundNotification(isPausedState = false, countdownRemaining = 0)
+        registerShakeDetectorIfEnabled()
+        RecorduWidgetProvider.refreshAllWidgets(this)
+      }
+
       updateSharedState(
         isRecording = true,
+        isPaused = false,
+        isCountdown = false,
+        countdownRemaining = 0,
         startedAtMs = startTimeMs,
         outputUri = null,
         fps = fps,
@@ -276,15 +541,55 @@ class ScreenRecordService : Service() {
           )
         }, "RecorduAudioMix").apply { start() }
       }
-    } catch (e: Exception) {
+    } catch (_: Exception) {
       stopCaptureInternal()
       stopSelf()
     }
   }
 
+  private fun registerShakeDetectorIfEnabled() {
+    if (!shakeToStopEnabled) return
+    val sm = getSystemService(Context.SENSOR_SERVICE) as? SensorManager ?: return
+    val accel = sm.getDefaultSensor(Sensor.TYPE_ACCELEROMETER) ?: return
+    sensorManager = sm
+    sm.registerListener(this, accel, SensorManager.SENSOR_DELAY_UI)
+  }
+
+  private fun unregisterShakeDetector() {
+    try {
+      sensorManager?.unregisterListener(this)
+    } catch (_: Exception) {}
+    sensorManager = null
+  }
+
+  override fun onSensorChanged(event: SensorEvent?) {
+    if (event?.sensor?.type != Sensor.TYPE_ACCELEROMETER || !isCapturing.get()) return
+    val now = System.currentTimeMillis()
+    if (now - captureBootedAtMs < 1800L) return
+
+    val ax = event.values[0]
+    val ay = event.values[1]
+    val az = event.values[2]
+    val magnitude = sqrt(ax * ax + ay * ay + az * az)
+    if (magnitude > 24.5f) {
+      if (now - firstShakeHitMs in 180L..900L) {
+        firstShakeHitMs = 0L
+        vibratePulse(longArrayOf(0, 60, 50, 60))
+        stopCaptureInternal()
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf()
+      } else {
+        firstShakeHitMs = now
+      }
+    }
+  }
+
+  override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
+
   private fun drainVideoEncoderLoop(expectedTracks: Int) {
     val encoder = videoEncoder ?: return
     val bufferInfo = MediaCodec.BufferInfo()
+    val adjustedInfo = MediaCodec.BufferInfo()
 
     while (isCapturing.get()) {
       val outIndex = try {
@@ -305,14 +610,23 @@ class ScreenRecordService : Service() {
         }
         outIndex >= 0 -> {
           val encodedData = encoder.getOutputBuffer(outIndex)
-          if (encodedData != null && bufferInfo.size > 0 &&
+          val currentlyPaused = isPaused.get()
+          if (!currentlyPaused &&
+            encodedData != null &&
+            bufferInfo.size > 0 &&
             (bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0
           ) {
             synchronized(muxerLock) {
               if (muxerStarted.get() && videoTrackIndex >= 0) {
+                val adjPts = maxOf(
+                  lastVideoPtsUs + 100L,
+                  bufferInfo.presentationTimeUs - totalPausedUs.get()
+                )
+                lastVideoPtsUs = adjPts
+                adjustedInfo.set(bufferInfo.offset, bufferInfo.size, adjPts, bufferInfo.flags)
                 encodedData.position(bufferInfo.offset)
                 encodedData.limit(bufferInfo.offset + bufferInfo.size)
-                mediaMuxer?.writeSampleData(videoTrackIndex, encodedData, bufferInfo)
+                mediaMuxer?.writeSampleData(videoTrackIndex, encodedData, adjustedInfo)
               }
             }
           }
@@ -391,6 +705,15 @@ class ScreenRecordService : Service() {
       var totalFramesQueued = 0L
 
       while (isCapturing.get()) {
+        if (isPaused.get()) {
+          // Drain hardware audio ring buffers silently while paused so resume has 0 stale audio lag
+          systemRecord?.read(sysBytes, 0, chunkBytes)
+          micRecord?.read(micBytes, 0, chunkBytes)
+          drainAudioAvailable(encoder, bufferInfo, expectedTracks)
+          Thread.sleep(15)
+          continue
+        }
+
         val sysRead = systemRecord?.read(sysBytes, 0, chunkBytes) ?: 0
         val micRead = micRecord?.read(micBytes, 0, chunkBytes) ?: 0
         val bytesToFeed = when {
@@ -438,17 +761,17 @@ class ScreenRecordService : Service() {
 
       val eosIdx = encoder.dequeueInputBuffer(10_000)
       if (eosIdx >= 0) {
+        val eosPts = startPtsUs + (totalFramesQueued * 1_000_000L) / AUDIO_SAMPLE_RATE
         encoder.queueInputBuffer(
           eosIdx,
           0,
           0,
-          System.nanoTime() / 1000L,
+          eosPts,
           MediaCodec.BUFFER_FLAG_END_OF_STREAM
         )
       }
       drainAudioAvailable(encoder, bufferInfo, expectedTracks)
     } catch (_: Exception) {
-      // Safe shutdown on revocation
     } finally {
       try {
         systemRecord?.stop()
@@ -480,7 +803,9 @@ class ScreenRecordService : Service() {
         }
         outIndex >= 0 -> {
           val encoded = encoder.getOutputBuffer(outIndex)
-          if (encoded != null && bufferInfo.size > 0 &&
+          if (!isPaused.get() &&
+            encoded != null &&
+            bufferInfo.size > 0 &&
             (bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0
           ) {
             synchronized(muxerLock) {
@@ -508,7 +833,33 @@ class ScreenRecordService : Service() {
   }
 
   private fun stopCaptureInternal() {
-    if (!isCapturing.getAndSet(false)) return
+    unregisterShakeDetector()
+    val wasCountingDown = inCountdown.getAndSet(false)
+    if (!isCapturing.getAndSet(false)) {
+      if (wasCountingDown) {
+        updateSharedState(
+          isRecording = false,
+          isPaused = false,
+          isCountdown = false,
+          countdownRemaining = 0,
+          startedAtMs = 0L,
+          outputUri = null,
+          fps = currentFps,
+          width = currentWidth,
+          height = currentHeight
+        )
+        mainHandler.post {
+          FloatingOverlayService.restoreIdleBubble()
+          RecorduWidgetProvider.refreshAllWidgets(this)
+        }
+      }
+      return
+    }
+
+    if (isPaused.getAndSet(false)) {
+      val extraPausedUs = ((System.nanoTime() - pauseStartedNano).coerceAtLeast(0L)) / 1000L
+      totalPausedUs.addAndGet(extraPausedUs)
+    }
 
     try {
       videoEncoder?.signalEndOfInputStream()
@@ -559,9 +910,14 @@ class ScreenRecordService : Service() {
     mediaProjection = null
 
     val savedUri = activeOutputFile?.let { "file://${it.absolutePath}" }
-    val elapsed = (System.currentTimeMillis() - currentStartedAtMs).coerceAtLeast(0L)
+    val activePausedMs = totalPausedUs.get() / 1000L
+    val elapsed = ((System.currentTimeMillis() - currentStartedAtMs) - activePausedMs).coerceAtLeast(500L)
+
     updateSharedState(
       isRecording = false,
+      isPaused = false,
+      isCountdown = false,
+      countdownRemaining = 0,
       startedAtMs = 0L,
       outputUri = savedUri,
       fps = currentFps,
@@ -569,6 +925,11 @@ class ScreenRecordService : Service() {
       height = currentHeight,
       finalDurationMs = elapsed
     )
+
+    mainHandler.post {
+      FloatingOverlayService.restoreIdleBubble()
+      RecorduWidgetProvider.refreshAllWidgets(this)
+    }
   }
 
   override fun onDestroy() {
@@ -578,7 +939,11 @@ class ScreenRecordService : Service() {
 
   companion object {
     const val ACTION_START = "com.recordu.engine.ACTION_START_CAPTURE"
+    const val ACTION_PAUSE = "com.recordu.engine.ACTION_PAUSE_CAPTURE"
+    const val ACTION_RESUME = "com.recordu.engine.ACTION_RESUME_CAPTURE"
+    const val ACTION_TOGGLE_PAUSE = "com.recordu.engine.ACTION_TOGGLE_PAUSE"
     const val ACTION_STOP = "com.recordu.engine.ACTION_STOP_CAPTURE"
+
     const val EXTRA_RESULT_CODE = "result_code"
     const val EXTRA_RESULT_DATA = "result_data"
     const val EXTRA_FPS = "fps"
@@ -586,6 +951,11 @@ class ScreenRecordService : Service() {
     const val EXTRA_SYSTEM_AUDIO = "system_audio"
     const val EXTRA_MIC_AUDIO = "mic_audio"
     const val EXTRA_BITRATE_MBPS = "bitrate_mbps"
+    const val EXTRA_COUNTDOWN_SEC = "countdown_sec"
+    const val EXTRA_HIDE_OVERLAY = "hide_overlay"
+    const val EXTRA_SHAKE_TO_STOP = "shake_to_stop"
+
+    const val PREFS_NAME = "recordu_quick_prefs"
 
     private const val CHANNEL_ID = "recordu_gpu_capture"
     private const val NOTIFICATION_ID = 4910
@@ -593,7 +963,12 @@ class ScreenRecordService : Service() {
     private const val AUDIO_CHANNELS = 2
 
     @Volatile var currentlyRecording: Boolean = false
+    @Volatile var currentlyPaused: Boolean = false
+    @Volatile var currentlyCountdown: Boolean = false
+    @Volatile var currentCountdownRem: Int = 0
     @Volatile var currentStartedAtMs: Long = 0L
+    @Volatile var currentPauseStartedMs: Long = 0L
+    @Volatile var totalPausedMsShared: Long = 0L
     @Volatile var lastOutputUri: String? = null
     @Volatile var lastDurationMs: Long = 0L
     @Volatile var currentFps: Int = 60
@@ -603,6 +978,9 @@ class ScreenRecordService : Service() {
 
     private fun updateSharedState(
       isRecording: Boolean,
+      isPaused: Boolean,
+      isCountdown: Boolean,
+      countdownRemaining: Int,
       startedAtMs: Long,
       outputUri: String?,
       fps: Int,
@@ -610,8 +988,17 @@ class ScreenRecordService : Service() {
       height: Int,
       finalDurationMs: Long = 0L
     ) {
+      val wasPaused = currentlyPaused
       currentlyRecording = isRecording
+      currentlyPaused = isPaused
+      currentlyCountdown = isCountdown
+      currentCountdownRem = countdownRemaining
       currentStartedAtMs = startedAtMs
+      if (isPaused && !wasPaused) {
+        currentPauseStartedMs = System.currentTimeMillis()
+      } else if (!isPaused) {
+        currentPauseStartedMs = 0L
+      }
       if (outputUri != null) {
         lastOutputUri = outputUri
       }
@@ -620,26 +1007,26 @@ class ScreenRecordService : Service() {
       currentWidth = width
       currentHeight = height
 
-      val payload = mapOf(
-        "isRecording" to isRecording,
-        "durationMs" to if (isRecording) 0L else finalDurationMs,
-        "outputUri" to (outputUri ?: lastOutputUri),
-        "fps" to fps,
-        "width" to width,
-        "height" to height
-      )
+      val payload = snapshotStatus()
       statusListener?.invoke(payload)
     }
 
+    fun activeDurationMs(): Long {
+      if (!currentlyRecording || currentStartedAtMs <= 0L) return lastDurationMs
+      val now = System.currentTimeMillis()
+      val ongoingPause = if (currentlyPaused && currentPauseStartedMs > 0L) {
+        (now - currentPauseStartedMs).coerceAtLeast(0L)
+      } else 0L
+      return ((now - currentStartedAtMs) - totalPausedMsShared - ongoingPause).coerceAtLeast(0L)
+    }
+
     fun snapshotStatus(): Map<String, Any?> {
-      val duration = if (currentlyRecording && currentStartedAtMs > 0L) {
-        (System.currentTimeMillis() - currentStartedAtMs).coerceAtLeast(0L)
-      } else {
-        lastDurationMs
-      }
       return mapOf(
         "isRecording" to currentlyRecording,
-        "durationMs" to duration,
+        "isPaused" to currentlyPaused,
+        "isCountdown" to currentlyCountdown,
+        "countdownRemaining" to currentCountdownRem,
+        "durationMs" to activeDurationMs(),
         "outputUri" to lastOutputUri,
         "fps" to currentFps,
         "width" to currentWidth,

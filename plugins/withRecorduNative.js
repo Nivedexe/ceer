@@ -11,6 +11,8 @@ const ANDROID_PERMISSIONS = [
   'android.permission.FOREGROUND_SERVICE_MICROPHONE',
   'android.permission.RECORD_AUDIO',
   'android.permission.POST_NOTIFICATIONS',
+  'android.permission.SYSTEM_ALERT_WINDOW',
+  'android.permission.VIBRATE',
   'android.permission.READ_MEDIA_VIDEO',
   'android.permission.READ_MEDIA_AUDIO',
 ];
@@ -50,6 +52,25 @@ function withRecorduAndroid(config) {
             'android:foregroundServiceType': 'mediaProjection|microphone',
           },
         });
+      }
+
+      // Attach Home Screen App Icon Long-Press Quick Start Shortcuts to MainActivity
+      const mainActivity = (mainApp.activity || []).find(
+        (a) => a.$ && a.$['android:name'] === '.MainActivity'
+      );
+      if (mainActivity) {
+        mainActivity['meta-data'] = mainActivity['meta-data'] || [];
+        const hasShortcuts = mainActivity['meta-data'].some(
+          (m) => m.$ && m.$['android:name'] === 'android.app.shortcuts'
+        );
+        if (!hasShortcuts) {
+          mainActivity['meta-data'].push({
+            $: {
+              'android:name': 'android.app.shortcuts',
+              'android:resource': '@xml/recordu_shortcuts',
+            },
+          });
+        }
       }
     }
 
@@ -93,6 +114,29 @@ function withRecorduIOS(config) {
 
     plist.RecorduAppGroup = APP_GROUP_ID;
     plist.RecorduBroadcastExtensionBundleId = `${bundleId}.${BROADCAST_EXTENSION_BUNDLE_SUFFIX}`;
+
+    // iOS Home Screen Long-Press Quick Start Actions
+    plist.UIApplicationShortcutItems = [
+      {
+        UIApplicationShortcutItemType: 'com.recordu.quickrecord60',
+        UIApplicationShortcutItemTitle: 'Quick Record 60 FPS',
+        UIApplicationShortcutItemSubtitle: 'Start hardware ReplayKit capture',
+        UIApplicationShortcutItemIconType: 'UIApplicationShortcutIconTypeCaptureVideo',
+      },
+      {
+        UIApplicationShortcutItemType: 'com.recordu.quickrecord120',
+        UIApplicationShortcutItemTitle: 'Pro Record 120 FPS',
+        UIApplicationShortcutItemSubtitle: 'High-FPS capture for Motion Blur',
+        UIApplicationShortcutItemIconType: 'UIApplicationShortcutIconTypeCaptureVideo',
+      },
+      {
+        UIApplicationShortcutItemType: 'com.recordu.openstudio',
+        UIApplicationShortcutItemTitle: 'Open Studio Editor',
+        UIApplicationShortcutItemSubtitle: 'Cut, Merge, Motion Blur & Fades',
+        UIApplicationShortcutItemIconType: 'UIApplicationShortcutIconTypeCompose',
+      },
+    ];
+
     return modConfig;
   });
 

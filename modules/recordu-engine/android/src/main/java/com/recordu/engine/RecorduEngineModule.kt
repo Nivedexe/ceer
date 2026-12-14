@@ -1,11 +1,15 @@
 package com.recordu.engine
 
 import android.app.Activity
+import android.appwidget.AppWidgetManager
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.media.projection.MediaProjectionConfig
 import android.media.projection.MediaProjectionManager
+import android.net.Uri
 import android.os.Build
+import android.provider.Settings
 import androidx.core.content.ContextCompat
 import androidx.media3.common.util.UnstableApi
 import expo.modules.kotlin.Promise
@@ -45,6 +49,74 @@ class RecorduEngineModule : Module() {
       true
     }
 
+    AsyncFunction("canDrawOverlays") {
+      Settings.canDrawOverlays(context)
+    }
+
+    AsyncFunction("requestOverlayPermission") {
+      if (Settings.canDrawOverlays(context)) {
+        return@AsyncFunction true
+      }
+      val intent = Intent(
+        Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+        Uri.parse("package:${context.packageName}")
+      ).apply {
+        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+      }
+      context.startActivity(intent)
+      false
+    }
+
+    AsyncFunction("setFloatingOverlayEnabled") { enabled: Boolean, hideDuringRecord: Boolean ->
+      val prefs = context.getSharedPreferences(ScreenRecordService.PREFS_NAME, Context.MODE_PRIVATE)
+      prefs.edit().putBoolean("hide_overlay", hideDuringRecord).apply()
+
+      if (!enabled) {
+        context.startService(
+          Intent(context, FloatingOverlayService::class.java).apply {
+            action = FloatingOverlayService.ACTION_HIDE_STOP
+          }
+        )
+        return@AsyncFunction false
+      }
+
+      if (!Settings.canDrawOverlays(context)) {
+        return@AsyncFunction false
+      }
+
+      context.startService(
+        Intent(context, FloatingOverlayService::class.java).apply {
+          action = FloatingOverlayService.ACTION_SHOW
+          putExtra(FloatingOverlayService.EXTRA_HIDE_DURING_RECORD, hideDuringRecord)
+        }
+      )
+      true
+    }
+
+    AsyncFunction("isFloatingOverlayEnabled") {
+      FloatingOverlayService.isOverlayRunning && Settings.canDrawOverlays(context)
+    }
+
+    AsyncFunction("requestPinHomeWidget") {
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        val mgr = AppWidgetManager.getInstance(context)
+        if (mgr.isRequestPinAppWidgetSupported) {
+          val provider = ComponentName(context, RecorduWidgetProvider::class.java)
+          return@AsyncFunction mgr.requestPinAppWidget(provider, null, null)
+        }
+      }
+      false
+    }
+
+    AsyncFunction("consumeLaunchShortcutAction") {
+      val activity = appContext.currentActivity ?: return@AsyncFunction null
+      val action = activity.intent?.getStringExtra("recordu_shortcut")
+      if (action != null) {
+        activity.intent?.removeExtra("recordu_shortcut")
+      }
+      action
+    }
+
     AsyncFunction("startScreenRecording") { configJsonStr: String, promise: Promise ->
       if (ScreenRecordService.currentlyRecording) {
         promise.resolve(ScreenRecordService.snapshotStatus())
@@ -57,6 +129,7 @@ class RecorduEngineModule : Module() {
       }
 
       val parsed = JSONObject(configJsonStr)
+      saveQuickPrefs(parsed)
       pendingConfigJson = parsed
       pendingRecordPromise = promise
 
@@ -69,8 +142,30 @@ class RecorduEngineModule : Module() {
       activity.startActivityForResult(captureIntent, REQUEST_MEDIA_PROJECTION)
     }
 
+    AsyncFunction("pauseScreenRecording") {
+      if (ScreenRecordService.currentlyRecording && !ScreenRecordService.currentlyPaused) {
+        context.startService(
+          Intent(context, ScreenRecordService::class.java).apply {
+            action = ScreenRecordService.ACTION_PAUSE
+          }
+        )
+      }
+      ScreenRecordService.snapshotStatus()
+    }
+
+    AsyncFunction("resumeScreenRecording") {
+      if (ScreenRecordService.currentlyRecording && ScreenRecordService.currentlyPaused) {
+        context.startService(
+          Intent(context, ScreenRecordService::class.java).apply {
+            action = ScreenRecordService.ACTION_RESUME
+          }
+        )
+      }
+      ScreenRecordService.snapshotStatus()
+    }
+
     AsyncFunction("stopScreenRecording") { promise: Promise ->
-      if (!ScreenRecordService.currentlyRecording) {
+      if (!ScreenRecordService.currentlyRecording && !ScreenRecordService.currentlyCountdown) {
         promise.resolve(ScreenRecordService.snapshotStatus())
         return@AsyncFunction
       }
@@ -79,10 +174,9 @@ class RecorduEngineModule : Module() {
       }
       context.startService(stopIntent)
 
-      // Poll briefly on background thread until muxer flushes final MP4 trailer
       Thread {
         var tries = 0
-        while (ScreenRecordService.currentlyRecording && tries < 30) {
+        while ((ScreenRecordService.currentlyRecording || ScreenRecordService.currentlyCountdown) && tries < 35) {
           Thread.sleep(60)
           tries++
         }
@@ -117,7 +211,7 @@ class RecorduEngineModule : Module() {
       true
     }
 
-    OnActivityResult { _, payload ->
+    OnActivityResult { activity, payload ->
       if (payload.requestCode == REQUEST_MEDIA_PROJECTION) {
         val promise = pendingRecordPromise
         val cfg = pendingConfigJson
@@ -125,6 +219,17 @@ class RecorduEngineModule : Module() {
         pendingConfigJson = null
 
         if (payload.resultCode == Activity.RESULT_OK && payload.data != null && cfg != null) {
+          val countdownSec = cfg.optInt("countdownSec", 3)
+          val autoMinimize = cfg.optBoolean("autoMinimizeOnStart", true)
+          val hideOverlay = cfg.optBoolean("hideOverlayDuringRecord", true)
+          val shakeToStop = cfg.optBoolean("shakeToStop", false)
+
+          if (autoMinimize) {
+            try {
+              activity.moveTaskToBack(true)
+            } catch (_: Exception) {}
+          }
+
           val serviceIntent = Intent(context, ScreenRecordService::class.java).apply {
             action = ScreenRecordService.ACTION_START
             putExtra(ScreenRecordService.EXTRA_RESULT_CODE, payload.resultCode)
@@ -140,11 +245,17 @@ class RecorduEngineModule : Module() {
               cfg.optBoolean("recordMicrophone", false)
             )
             putExtra(ScreenRecordService.EXTRA_BITRATE_MBPS, cfg.optInt("bitrateMbps", 16))
+            putExtra(ScreenRecordService.EXTRA_COUNTDOWN_SEC, countdownSec)
+            putExtra(ScreenRecordService.EXTRA_HIDE_OVERLAY, hideOverlay)
+            putExtra(ScreenRecordService.EXTRA_SHAKE_TO_STOP, shakeToStop)
           }
           ContextCompat.startForegroundService(context, serviceIntent)
           promise?.resolve(
             mapOf(
-              "isRecording" to true,
+              "isRecording" to (countdownSec == 0),
+              "isPaused" to false,
+              "isCountdown" to (countdownSec > 0),
+              "countdownRemaining" to countdownSec,
               "durationMs" to 0L
             )
           )
@@ -159,6 +270,20 @@ class RecorduEngineModule : Module() {
         }
       }
     }
+  }
+
+  private fun saveQuickPrefs(cfg: JSONObject) {
+    val prefs = context.getSharedPreferences(ScreenRecordService.PREFS_NAME, Context.MODE_PRIVATE)
+    prefs.edit()
+      .putInt("fps", cfg.optInt("fps", 60))
+      .putString("resolution", cfg.optString("resolution", "1080p"))
+      .putBoolean("system_audio", cfg.optBoolean("recordSystemAudio", true))
+      .putBoolean("mic_audio", cfg.optBoolean("recordMicrophone", false))
+      .putInt("bitrate_mbps", cfg.optInt("bitrateMbps", 16))
+      .putInt("countdown_sec", cfg.optInt("countdownSec", 3))
+      .putBoolean("hide_overlay", cfg.optBoolean("hideOverlayDuringRecord", true))
+      .putBoolean("shake_to_stop", cfg.optBoolean("shakeToStop", false))
+      .apply()
   }
 
   companion object {

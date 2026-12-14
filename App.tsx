@@ -1,6 +1,16 @@
-import React, { useCallback, useState } from 'react';
-import { Platform, Pressable, SafeAreaView, StatusBar as RNStatusBar, StyleSheet, Text, View } from 'react-native';
+import React, { useCallback, useEffect, useState } from 'react';
+import {
+  AppState,
+  Platform,
+  Pressable,
+  SafeAreaView,
+  StatusBar as RNStatusBar,
+  StyleSheet,
+  Text,
+  View,
+} from 'react-native';
 import { StatusBar } from 'expo-status-bar';
+import { consumeLaunchShortcutAction } from './modules/recordu-engine';
 import { EditorScreen } from './src/screens/EditorScreen';
 import { RecorderScreen } from './src/screens/RecorderScreen';
 import { Colors } from './src/theme/colors';
@@ -38,6 +48,22 @@ export default function App() {
 
   const handleUpdateExportSettings = useCallback((exportSettings: ExportSettings) => {
     setProject((prev) => ({ ...prev, exportSettings }));
+  }, []);
+
+  useEffect(() => {
+    const checkShortcut = async () => {
+      const action = await consumeLaunchShortcutAction();
+      if (action === 'open_editor') {
+        setMode('editor');
+      }
+    };
+    checkShortcut();
+    const sub = AppState.addEventListener('change', (state) => {
+      if (state === 'active') {
+        checkShortcut();
+      }
+    });
+    return () => sub.remove();
   }, []);
 
   return (

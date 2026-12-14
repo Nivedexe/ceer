@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+  <string name="recordu_widget_desc">1-tap Quick GPU Screen Record, Stealth Overlay Bubble, Pause/Stop, and Studio Editor</string>
+  <string name="shortcut_quick_60">Quick Record 60fps</string>
+  <string name="shortcut_quick_60_long">Quick Record Screen (60 FPS)</string>
+  <string name="shortcut_quick_120">Pro Record 120fps</string>
+  <string name="shortcut_quick_120_long">Pro Record Screen (120 FPS Motion Blur)</string>
+  <string name="shortcut_open_studio">Open Studio</string>
+  <string name="shortcut_open_studio_long">Open Mini-CapCut Timeline Studio</string>
+  <string name="quick_tile_label">RECORDu Record</string>
+</resources>

@@ -1,2 +1,43 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+  <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+  <uses-permission android:name="android.permission.VIBRATE" />
+
+  <application>
+    <activity
+      android:name="com.recordu.engine.QuickRecordActivity"
+      android:theme="@android:style/Theme.Translucent.NoTitleBar"
+      android:excludeFromRecents="true"
+      android:noHistory="true"
+      android:taskAffinity=""
+      android:exported="true" />
+
+    <service
+      android:name="com.recordu.engine.FloatingOverlayService"
+      android:enabled="true"
+      android:exported="false" />
+
+    <service
+      android:name="com.recordu.engine.RecorduTileService"
+      android:icon="@android:drawable/presence_video_online"
+      android:label="@string/quick_tile_label"
+      android:permission="android.permission.BIND_QUICK_SETTINGS_TILE"
+      android:exported="true">
+      <intent-filter>
+        <action android:name="android.service.quicksettings.action.QS_TILE" />
+      </intent-filter>
+    </service>
+
+    <receiver
+      android:name="com.recordu.engine.RecorduWidgetProvider"
+      android:label="RECORDu Quick Studio"
+      android:exported="true">
+      <intent-filter>
+        <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+        <action android:name="com.recordu.engine.ACTION_WIDGET_TOGGLE_OVERLAY" />
+      </intent-filter>
+      <meta-data
+        android:name="android.appwidget.provider"
+        android:resource="@xml/recordu_widget_info" />
+    </receiver>
+  </application>
 </manifest>

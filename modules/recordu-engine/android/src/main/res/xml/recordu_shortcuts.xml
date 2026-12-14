@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+  <shortcut
+    android:shortcutId="quick_record_60"
+    android:enabled="true"
+    android:icon="@android:drawable/presence_video_online"
+    android:shortcutShortLabel="@string/shortcut_quick_60"
+    android:shortcutLongLabel="@string/shortcut_quick_60_long">
+    <intent
+      android:action="com.recordu.engine.ACTION_QUICK_START"
+      android:targetPackage="com.recordu.mobile"
+      android:targetClass="com.recordu.engine.QuickRecordActivity">
+      <extra android:name="override_fps" android:value="60" />
+    </intent>
+  </shortcut>
+
+  <shortcut
+    android:shortcutId="quick_record_120"
+    android:enabled="true"
+    android:icon="@android:drawable/presence_video_online"
+    android:shortcutShortLabel="@string/shortcut_quick_120"
+    android:shortcutLongLabel="@string/shortcut_quick_120_long">
+    <intent
+      android:action="com.recordu.engine.ACTION_QUICK_START"
+      android:targetPackage="com.recordu.mobile"
+      android:targetClass="com.recordu.engine.QuickRecordActivity">
+      <extra android:name="override_fps" android:value="120" />
+    </intent>
+  </shortcut>
+
+  <shortcut
+    android:shortcutId="open_studio"
+    android:enabled="true"
+    android:icon="@android:drawable/ic_menu_edit"
+    android:shortcutShortLabel="@string/shortcut_open_studio"
+    android:shortcutLongLabel="@string/shortcut_open_studio_long">
+    <intent
+      android:action="android.intent.action.VIEW"
+      android:targetPackage="com.recordu.mobile"
+      android:targetClass="com.recordu.mobile.MainActivity">
+      <extra android:name="recordu_shortcut" android:value="open_editor" />
+    </intent>
+  </shortcut>
+</shortcuts>

@@ -1,7 +1,8 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Alert,
   AppState,
+  Linking,
   PermissionsAndroid,
   Platform,
   Pressable,
@@ -14,10 +15,18 @@ import {
 import * as Haptics from 'expo-haptics';
 import * as ImagePicker from 'expo-image-picker';
 import {
+  canDrawOverlays,
   checkPendingBroadcastRecording,
   getRecordingStatus,
+  isFloatingOverlayEnabled,
   isNativeGpuEngineAvailable,
+  pauseScreenRecording,
   presentIosBroadcastPicker,
+  requestIosNotificationPermission,
+  requestOverlayPermission,
+  requestPinHomeWidget,
+  resumeScreenRecording,
+  setFloatingOverlayEnabled,
   startScreenRecording,
   stopScreenRecording,
   subscribeRecordingStatus,
@@ -27,6 +36,7 @@ import { Colors, formatDurationMs } from '../theme/colors';
 import {
   CaptureFps,
   CaptureResolution,
+  CountdownSeconds,
   RecordingConfig,
   TimelineClip,
 } from '../types/timeline';
@@ -49,41 +59,166 @@ export const RecorderScreen: React.FC<RecorderScreenProps> = ({
     recordSystemAudio: true,
     recordMicrophone: false,
     bitrateMbps: 16,
+    countdownSec: 3,
+    autoMinimizeOnStart: true,
+    hideOverlayDuringRecord: true,
+    shakeToStop: false,
   });
 
   const [isRecording, setIsRecording] = useState(false);
+  const [isPaused, setIsPaused] = useState(false);
+  const [isCountdown, setIsCountdown] = useState(false);
+  const [countdownRem, setCountdownRem] = useState(0);
   const [elapsedMs, setElapsedMs] = useState(0);
-  const startedAtRef = useRef<number | null>(null);
+
+  const [notifGranted, setNotifGranted] = useState<boolean>(true);
+  const [overlayPermGranted, setOverlayPermGranted] = useState<boolean>(false);
+  const [overlayBubbleActive, setOverlayBubbleActive] = useState<boolean>(false);
+  const wantOverlayOnReturnRef = useRef(false);
+
   const handledOutputUriRef = useRef<string | null>(null);
   const nativeReady = isNativeGpuEngineAvailable();
 
-  // Poll elapsed timer smoothly while active
-  useEffect(() => {
-    if (!isRecording) return;
-    const timer = setInterval(() => {
-      if (startedAtRef.current) {
-        setElapsedMs(Date.now() - startedAtRef.current);
+  // 1. Ask Notification Permission FIRST on initial launch + check Overlay state
+  const ensureNotificationPermissionFirst = useCallback(async (openSettingsIfBlocked = false) => {
+    if (Platform.OS === 'android') {
+      if (Number(Platform.Version) < 33) {
+        setNotifGranted(true);
+        return true;
       }
-    }, 100);
-    return () => clearInterval(timer);
-  }, [isRecording]);
+      try {
+        const already = await PermissionsAndroid.check(
+          PermissionsAndroid.PERMISSIONS.POST_NOTIFICATIONS
+        );
+        if (already) {
+          setNotifGranted(true);
+          return true;
+        }
+        const res = await PermissionsAndroid.request(
+          PermissionsAndroid.PERMISSIONS.POST_NOTIFICATIONS
+        );
+        const granted = res === PermissionsAndroid.RESULTS.GRANTED;
+        setNotifGranted(granted);
+        if (!granted && openSettingsIfBlocked) {
+          Linking.openSettings().catch(() => {});
+        }
+        return granted;
+      } catch {
+        return false;
+      }
+    } else if (Platform.OS === 'ios') {
+      const granted = await requestIosNotificationPermission();
+      setNotifGranted(granted);
+      if (!granted && openSettingsIfBlocked) {
+        Linking.openSettings().catch(() => {});
+      }
+      return granted;
+    }
+    return true;
+  }, []);
 
-  // Listen to native foreground service / ReplayKit events and foreground returns
+  const syncOverlayAndRecorderState = useCallback(async () => {
+    if (Platform.OS === 'android') {
+      const canDraw = await canDrawOverlays();
+      setOverlayPermGranted(canDraw);
+
+      if (canDraw && wantOverlayOnReturnRef.current) {
+        wantOverlayOnReturnRef.current = false;
+        const started = await setFloatingOverlayEnabled(
+          true,
+          config.hideOverlayDuringRecord ?? true
+        );
+        setOverlayBubbleActive(started);
+      } else {
+        const running = await isFloatingOverlayEnabled();
+        setOverlayBubbleActive(running);
+      }
+
+      if (Number(Platform.Version) >= 33) {
+        const hasNotif = await PermissionsAndroid.check(
+          PermissionsAndroid.PERMISSIONS.POST_NOTIFICATIONS
+        );
+        setNotifGranted(hasNotif);
+      }
+    }
+
+    const status = await getRecordingStatus();
+    setIsRecording(status.isRecording);
+    setIsPaused(Boolean(status.isPaused));
+    setIsCountdown(Boolean(status.isCountdown));
+    setCountdownRem(status.countdownRemaining ?? 0);
+    if (status.isRecording) {
+      setElapsedMs(status.durationMs || 0);
+    }
+    if (!status.isRecording && status.outputUri && handledOutputUriRef.current !== status.outputUri) {
+      handledOutputUriRef.current = status.outputUri;
+      onClipReady(
+        createTimelineClip({
+          name: `Capture ${new Date().toLocaleTimeString()}`,
+          sourceUri: status.outputUri,
+          sourceDurationMs: Math.max(1000, status.durationMs || 5000),
+          fps: status.fps ?? config.fps,
+          width: status.width,
+          height: status.height,
+        })
+      );
+    }
+  }, [config.fps, config.hideOverlayDuringRecord, onClipReady]);
+
+  useEffect(() => {
+    let mounted = true;
+    const timer = setTimeout(async () => {
+      if (!mounted) return;
+      await ensureNotificationPermissionFirst(false);
+      if (mounted) {
+        await syncOverlayAndRecorderState();
+      }
+    }, 50);
+    return () => {
+      mounted = false;
+      clearTimeout(timer);
+    };
+  }, [ensureNotificationPermissionFirst, syncOverlayAndRecorderState]);
+
+  // Poll live pause-aware duration from native service while recording
+  useEffect(() => {
+    if (!isRecording && !isCountdown) return;
+    const timer = setInterval(async () => {
+      const status = await getRecordingStatus();
+      setIsRecording(status.isRecording);
+      setIsPaused(Boolean(status.isPaused));
+      setIsCountdown(Boolean(status.isCountdown));
+      setCountdownRem(status.countdownRemaining ?? 0);
+      if (status.isRecording) {
+        setElapsedMs(status.durationMs || 0);
+      }
+    }, 200);
+    return () => clearInterval(timer);
+  }, [isCountdown, isRecording]);
+
+  // Subscribe to native foreground service events and foreground AppState returns
   useEffect(() => {
     const sub = subscribeRecordingStatus((status) => {
       setIsRecording(status.isRecording);
-      if (!status.isRecording && status.outputUri) {
+      setIsPaused(Boolean(status.isPaused));
+      setIsCountdown(Boolean(status.isCountdown));
+      setCountdownRem(status.countdownRemaining ?? 0);
+      if (status.isRecording) {
+        setElapsedMs(status.durationMs || 0);
+      }
+      if (!status.isRecording && !status.isCountdown && status.outputUri) {
         if (handledOutputUriRef.current !== status.outputUri) {
           handledOutputUriRef.current = status.outputUri;
-          const clip = createTimelineClip({
-            name: `Capture ${new Date().toLocaleTimeString()}`,
-            sourceUri: status.outputUri,
-            sourceDurationMs: Math.max(1000, status.durationMs || elapsedMs || 5000),
-            fps: status.fps ?? config.fps,
-            width: status.width,
-            height: status.height,
-          });
-          onClipReady(clip);
+          onClipReady(
+            createTimelineClip({
+              name: `Capture ${new Date().toLocaleTimeString()}`,
+              sourceUri: status.outputUri,
+              sourceDurationMs: Math.max(1000, status.durationMs || elapsedMs || 5000),
+              fps: status.fps ?? config.fps,
+              width: status.width,
+              height: status.height,
+            })
+          );
         }
       }
     });
@@ -104,19 +239,7 @@ export const RecorderScreen: React.FC<RecorderScreenProps> = ({
             );
           }
         }
-        const status = await getRecordingStatus();
-        setIsRecording(status.isRecording);
-        if (!status.isRecording && status.outputUri && handledOutputUriRef.current !== status.outputUri) {
-          handledOutputUriRef.current = status.outputUri;
-          onClipReady(
-            createTimelineClip({
-              name: `Capture ${new Date().toLocaleTimeString()}`,
-              sourceUri: status.outputUri,
-              sourceDurationMs: Math.max(1000, status.durationMs || 5000),
-              fps: status.fps ?? config.fps,
-            })
-          );
-        }
+        await syncOverlayAndRecorderState();
       }
     });
 
@@ -124,73 +247,125 @@ export const RecorderScreen: React.FC<RecorderScreenProps> = ({
       sub.remove();
       appStateSub.remove();
     };
-  }, [config.fps, elapsedMs, onClipReady]);
+  }, [config.fps, elapsedMs, onClipReady, syncOverlayAndRecorderState]);
 
-  const requestAndroidRuntimePermissions = async () => {
-    if (Platform.OS !== 'android') return true;
-    try {
-      const perms: (typeof PermissionsAndroid.PERMISSIONS)[keyof typeof PermissionsAndroid.PERMISSIONS][] = [];
-      if (config.recordMicrophone) {
-        perms.push(PermissionsAndroid.PERMISSIONS.RECORD_AUDIO);
-      }
-      if (Number(Platform.Version) >= 33) {
-        perms.push(PermissionsAndroid.PERMISSIONS.POST_NOTIFICATIONS);
-      }
-      if (perms.length > 0) {
-        await PermissionsAndroid.requestMultiple(perms);
-      }
-      return true;
-    } catch {
-      return true;
+  const requestPreCapturePermissions = async () => {
+    // Always ask Notification permission first so Pause/Stop shade controls appear
+    await ensureNotificationPermissionFirst(false);
+    if (Platform.OS === 'android' && config.recordMicrophone) {
+      try {
+        await PermissionsAndroid.request(PermissionsAndroid.PERMISSIONS.RECORD_AUDIO);
+      } catch {}
     }
   };
 
-  const handleToggleRecord = async () => {
+  const handleStartWithOverride = async (overridePatch?: Partial<RecordingConfig>) => {
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => {});
+    try {
+      await requestPreCapturePermissions();
+      const effectiveCfg: RecordingConfig = { ...config, ...overridePatch };
+      const status = await startScreenRecording(effectiveCfg);
+      setIsRecording(status.isRecording);
+      setIsPaused(Boolean(status.isPaused));
+      setIsCountdown(Boolean(status.isCountdown));
+      setCountdownRem(status.countdownRemaining ?? 0);
+      setElapsedMs(0);
+    } catch (err: any) {
+      Alert.alert(
+        'Screen Recording Cancelled',
+        err?.message ?? 'Accept the system screen capture prompt to start recording.'
+      );
+    }
+  };
 
-    if (isRecording) {
-      try {
-        const res = await stopScreenRecording();
-        setIsRecording(false);
-        startedAtRef.current = null;
-        if (res.outputUri && handledOutputUriRef.current !== res.outputUri) {
-          handledOutputUriRef.current = res.outputUri;
-          onClipReady(
-            createTimelineClip({
-              name: `Capture ${new Date().toLocaleTimeString()}`,
-              sourceUri: res.outputUri,
-              sourceDurationMs: Math.max(1000, res.durationMs || elapsedMs || 4000),
-              fps: res.fps ?? config.fps,
-              width: res.width,
-              height: res.height,
-            })
-          );
-        }
-      } catch (err: any) {
-        Alert.alert('Stop Failed', err?.message ?? 'Could not finalize screen recording.');
+  const handlePauseOrResume = async () => {
+    Haptics.selectionAsync().catch(() => {});
+    if (isPaused) {
+      const status = await resumeScreenRecording();
+      setIsPaused(Boolean(status.isPaused));
+    } else {
+      const status = await pauseScreenRecording();
+      setIsPaused(Boolean(status.isPaused));
+    }
+  };
+
+  const handleQuickStop = async () => {
+    Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
+    try {
+      const res = await stopScreenRecording();
+      setIsRecording(false);
+      setIsPaused(false);
+      setIsCountdown(false);
+      if (res.outputUri && handledOutputUriRef.current !== res.outputUri) {
+        handledOutputUriRef.current = res.outputUri;
+        onClipReady(
+          createTimelineClip({
+            name: `Capture ${new Date().toLocaleTimeString()}`,
+            sourceUri: res.outputUri,
+            sourceDurationMs: Math.max(1000, res.durationMs || elapsedMs || 4000),
+            fps: res.fps ?? config.fps,
+            width: res.width,
+            height: res.height,
+          })
+        );
       }
+    } catch (err: any) {
+      Alert.alert('Stop Failed', err?.message ?? 'Could not finalize screen recording.');
+    }
+  };
+
+  const handleToggleFloatingOverlay = async (enable: boolean) => {
+    Haptics.selectionAsync().catch(() => {});
+    if (!enable) {
+      await setFloatingOverlayEnabled(false, config.hideOverlayDuringRecord ?? true);
+      setOverlayBubbleActive(false);
       return;
     }
 
-    try {
-      await requestAndroidRuntimePermissions();
-      const status = await startScreenRecording(config);
-      if (status.isRecording) {
-        startedAtRef.current = Date.now();
-        setElapsedMs(0);
-        setIsRecording(true);
-      }
-    } catch (err: any) {
+    const canDraw = await canDrawOverlays();
+    if (!canDraw) {
       Alert.alert(
-        'Screen Recording Unavailable',
-        err?.message ??
-          'Build the native Android APK or iOS Dev Client to enable hardware GPU screen recording.'
+        'Allow Display Over Other Apps',
+        'Enable "Appear on top / Display over other apps" for RECORDu so the floating quick-control bubble works over games and apps (it automatically hides itself from your recorded video!).',
+        [
+          { text: 'Cancel', style: 'cancel' },
+          {
+            text: 'Open Permission',
+            onPress: async () => {
+              wantOverlayOnReturnRef.current = true;
+              await requestOverlayPermission();
+            },
+          },
+        ]
+      );
+      return;
+    }
+
+    const started = await setFloatingOverlayEnabled(true, config.hideOverlayDuringRecord ?? true);
+    setOverlayBubbleActive(started);
+  };
+
+  const handleStealthToggle = async (hideOverlayDuringRecord: boolean) => {
+    setConfig((c) => ({ ...c, hideOverlayDuringRecord }));
+    if (overlayBubbleActive) {
+      await setFloatingOverlayEnabled(true, hideOverlayDuringRecord);
+    }
+  };
+
+  const handlePinHomeWidget = async () => {
+    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
+    const pinned = await requestPinHomeWidget();
+    if (!pinned) {
+      Alert.alert(
+        'Home Screen Widget Ready',
+        'Long-press your Android Home Screen → Widgets → RECORDu Quick Studio to place the 1-tap Record / Pause / Overlay widget.'
       );
     }
   };
 
   const handleIosSystemBroadcast = async () => {
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
+    await ensureNotificationPermissionFirst(false);
     const opened = await presentIosBroadcastPicker();
     if (!opened) {
       Alert.alert(
@@ -230,48 +405,143 @@ export const RecorderScreen: React.FC<RecorderScreenProps> = ({
 
   const gpuPipelineBadge =
     Platform.OS === 'ios'
-      ? 'ReplayKit • VideoToolbox Hardware GPU'
-      : 'MediaProjection • Zero-Copy MediaCodec GPU';
+      ? '100% Offline • ReplayKit + VideoToolbox GPU'
+      : '100% Offline • Zero-Copy MediaCodec GPU';
 
   return (
     <ScrollView style={styles.screen} contentContainerStyle={styles.content}>
-      {/* Hardware Engine Banner */}
-      <View style={styles.enginePill}>
-        <View
-          style={[
-            styles.statusDot,
-            { backgroundColor: nativeReady ? Colors.emerald : Colors.amber },
-          ]}
-        />
-        <Text style={styles.engineText}>{gpuPipelineBadge}</Text>
-      </View>
-
-      {/* Hero Capture Dial */}
-      <View style={styles.heroCard}>
-        <Text style={styles.timerLabel}>
-          {isRecording ? 'RECORDING LIVE ON GPU' : 'READY TO CAPTURE'}
-        </Text>
-        <Text style={[styles.timerDigits, isRecording && { color: Colors.recordRed }]}>
-          {formatDurationMs(isRecording ? elapsedMs : 0)}
-        </Text>
+      {/* Top Hardware & Permissions Readiness Row */}
+      <View style={styles.badgeWrapRow}>
+        <View style={styles.enginePill}>
+          <View
+            style={[
+              styles.statusDot,
+              { backgroundColor: nativeReady ? Colors.emerald : Colors.amber },
+            ]}
+          />
+          <Text style={styles.engineText}>{gpuPipelineBadge}</Text>
+        </View>
 
         <Pressable
-          onPress={handleToggleRecord}
-          style={({ pressed }) => [
-            styles.recordOuterRing,
-            isRecording && styles.recordOuterRingActive,
-            pressed && { transform: [{ scale: 0.96 }] },
+          onPress={() => ensureNotificationPermissionFirst(true)}
+          style={[
+            styles.permBadge,
+            notifGranted ? styles.permBadgeOk : styles.permBadgeWarn,
           ]}
         >
-          <View style={[styles.recordInnerCore, isRecording && styles.recordInnerStop]} />
+          <Text
+            style={[
+              styles.permBadgeText,
+              { color: notifGranted ? Colors.emerald : Colors.amber },
+            ]}
+          >
+            {notifGranted ? '✓ Notifications On' : '! Allow Notifications'}
+          </Text>
         </Pressable>
+      </View>
+
+      {/* Hero Capture Dial + Quick Start / Pause / Stop Controls */}
+      <View style={styles.heroCard}>
+        <Text
+          style={[
+            styles.timerLabel,
+            isPaused && { color: Colors.amber },
+            isRecording && !isPaused && { color: Colors.recordRed },
+          ]}
+        >
+          {isCountdown
+            ? `STARTING IN ${countdownRem}s...`
+            : isRecording
+              ? isPaused
+                ? 'RECORDING PAUSED'
+                : 'RECORDING LIVE ON GPU'
+              : 'READY TO CAPTURE'}
+        </Text>
+
+        <Text
+          style={[
+            styles.timerDigits,
+            isRecording && !isPaused && { color: Colors.recordRed },
+            isPaused && { color: Colors.amber },
+          ]}
+        >
+          {isCountdown ? `00:0${countdownRem}.0` : formatDurationMs(isRecording ? elapsedMs : 0)}
+        </Text>
+
+        {!isRecording && !isCountdown ? (
+          <>
+            <Pressable
+              onPress={() => handleStartWithOverride()}
+              style={({ pressed }) => [
+                styles.recordOuterRing,
+                pressed && { transform: [{ scale: 0.96 }] },
+              ]}
+            >
+              <View style={styles.recordInnerCore} />
+            </Pressable>
+
+            {/* Quick-Start Row: Instant 0s Start & 120 FPS Pro Start */}
+            <View style={styles.quickLaunchRow}>
+              <Pressable
+                style={styles.quickChipBtn}
+                onPress={() =>
+                  handleStartWithOverride({ countdownSec: 0, autoMinimizeOnStart: true })
+                }
+              >
+                <Text style={styles.quickChipText}>⚡ Instant Start (0s)</Text>
+              </Pressable>
+
+              <Pressable
+                style={[styles.quickChipBtn, { borderColor: Colors.cyan }]}
+                onPress={() =>
+                  handleStartWithOverride({ fps: 120, countdownSec: 3, autoMinimizeOnStart: true })
+                }
+              >
+                <Text style={[styles.quickChipText, { color: Colors.cyan }]}>
+                  ★ Quick 120 FPS Pro
+                </Text>
+              </Pressable>
+            </View>
+          </>
+        ) : (
+          /* Active Recording or Countdown Quick Pause / Resume / Stop Transport */
+          <View style={styles.liveTransportRow}>
+            {isRecording && (
+              <Pressable
+                onPress={handlePauseOrResume}
+                style={[
+                  styles.transportActionBtn,
+                  isPaused ? styles.resumeBtn : styles.pauseBtn,
+                ]}
+              >
+                <Text
+                  style={[
+                    styles.transportActionText,
+                    isPaused && { color: '#04130E' },
+                  ]}
+                >
+                  {isPaused ? '▶ Resume' : '⏸ Pause'}
+                </Text>
+              </Pressable>
+            )}
+
+            <Pressable
+              onPress={handleQuickStop}
+              style={[styles.transportActionBtn, styles.stopBtn]}
+            >
+              <Text style={styles.transportActionText}>
+                {isCountdown ? '✕ Cancel' : '⏹ Quick Stop'}
+              </Text>
+            </Pressable>
+          </View>
+        )}
 
         <Text style={styles.recordHint}>
           {isRecording
-            ? 'Tap square or use notification shade to stop & open in Editor'
+            ? 'Control anytime from Notification Shade, Stealth Edge Overlay, Widget, or Shake'
             : Platform.OS === 'ios'
-              ? 'Tap to record in-app, or launch System Broadcast below for games'
-              : 'Tap to start zero-copy Android GPU screen + internal audio capture'}
+              ? 'Tap to capture, or launch System Broadcast below for games & apps'
+              : 'Auto-minimizes & hides floating overlay so only clean screen video is recorded'}
         </Text>
 
         {Platform.OS === 'ios' && !isRecording && (
@@ -280,6 +550,116 @@ export const RecorderScreen: React.FC<RecorderScreenProps> = ({
               Launch System-Wide iOS Screen & Game Broadcast
             </Text>
           </Pressable>
+        )}
+      </View>
+
+      {/* Floating Screen Overlay & Zero-Pixel Stealth Control Card (Android) */}
+      {Platform.OS === 'android' && (
+        <View style={styles.card}>
+          <View style={styles.cardHeaderBetween}>
+            <Text style={styles.sectionTitle}>Floating Screen Overlay & Widget</Text>
+            <Text
+              style={[
+                styles.miniStatusTag,
+                { color: overlayPermGranted ? Colors.emerald : Colors.amber },
+              ]}
+            >
+              {overlayPermGranted ? 'Overlay Allowed' : 'Needs Permission'}
+            </Text>
+          </View>
+
+          <View style={styles.switchRow}>
+            <View style={{ flex: 1, paddingRight: 12 }}>
+              <Text style={styles.switchTitle}>Floating Quick-Control Bubble</Text>
+              <Text style={styles.switchDesc}>
+                Accessibility-style floating pill over any game or app for 1-tap Record, Pause & Stop
+              </Text>
+            </View>
+            <Switch
+              value={overlayBubbleActive}
+              onValueChange={handleToggleFloatingOverlay}
+              trackColor={{ false: Colors.surfaceHighlight, true: Colors.cyan }}
+            />
+          </View>
+
+          <View style={styles.switchRow}>
+            <View style={{ flex: 1, paddingRight: 12 }}>
+              <Text style={styles.switchTitle}>Hide Overlay in Recorded Video (Stealth)</Text>
+              <Text style={styles.switchDesc}>
+                100% invisible in recorded video! Tap docked edge to Pause & show controls, double-tap edge to Quick Stop
+              </Text>
+            </View>
+            <Switch
+              value={config.hideOverlayDuringRecord ?? true}
+              onValueChange={handleStealthToggle}
+              trackColor={{ false: Colors.surfaceHighlight, true: Colors.emerald }}
+            />
+          </View>
+
+          <Pressable style={styles.widgetPinBtn} onPress={handlePinHomeWidget}>
+            <Text style={styles.widgetPinTitle}>＋ Add Quick-Record Widget to Home Screen</Text>
+            <Text style={styles.widgetPinSub}>
+              Also available in Swipe-Down Quick Settings Tile & App Icon Long-Press
+            </Text>
+          </Pressable>
+        </View>
+      )}
+
+      {/* Quick Start & Quick Stop Workflow Options */}
+      <View style={styles.card}>
+        <Text style={styles.sectionTitle}>Quick Start & Quick Stop Options</Text>
+
+        <Text style={styles.subLabel}>Pre-Record Countdown</Text>
+        <View style={styles.pillRow}>
+          {([0, 3, 5] as CountdownSeconds[]).map((sec) => {
+            const active = (config.countdownSec ?? 3) === sec;
+            return (
+              <Pressable
+                key={sec}
+                disabled={isRecording}
+                onPress={() => setConfig((c) => ({ ...c, countdownSec: sec }))}
+                style={[styles.optionPill, active && styles.optionPillActive]}
+              >
+                <Text style={[styles.optionPillText, active && styles.optionPillTextActive]}>
+                  {sec === 0 ? 'Instant (0s)' : `${sec}s Timer`}
+                </Text>
+              </Pressable>
+            );
+          })}
+        </View>
+
+        <View style={styles.switchRow}>
+          <View style={{ flex: 1, paddingRight: 12 }}>
+            <Text style={styles.switchTitle}>Auto-Minimize App on Start</Text>
+            <Text style={styles.switchDesc}>
+              Automatically switches to your Home Screen / previous app before recording starts
+            </Text>
+          </View>
+          <Switch
+            disabled={isRecording}
+            value={config.autoMinimizeOnStart ?? true}
+            onValueChange={(autoMinimizeOnStart) =>
+              setConfig((c) => ({ ...c, autoMinimizeOnStart }))
+            }
+            trackColor={{ false: Colors.surfaceHighlight, true: Colors.cyan }}
+          />
+        </View>
+
+        {Platform.OS === 'android' && (
+          <View style={[styles.switchRow, { borderBottomWidth: 0, paddingBottom: 0 }]}>
+            <View style={{ flex: 1, paddingRight: 12 }}>
+              <Text style={styles.switchTitle}>Shake Phone to Quick Stop</Text>
+              <Text style={styles.switchDesc}>
+                Shake your phone firmly twice to stop & save recording hands-free
+              </Text>
+            </View>
+            <Switch
+              disabled={isRecording}
+              value={config.shakeToStop ?? false}
+              onValueChange={(shakeToStop) => setConfig((c) => ({ ...c, shakeToStop }))}
+              trackColor={{ false: Colors.surfaceHighlight, true: Colors.amber }}
+            />
+          </View>
         )}
       </View>
 
@@ -405,36 +785,58 @@ const styles = StyleSheet.create({
     padding: 16,
     paddingBottom: 36,
   },
+  badgeWrapRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    justifyContent: 'center',
+    gap: 8,
+    marginBottom: 14,
+  },
   enginePill: {
     flexDirection: 'row',
     alignItems: 'center',
-    alignSelf: 'center',
     backgroundColor: Colors.surfaceElevated,
     borderWidth: 1,
     borderColor: Colors.border,
-    paddingHorizontal: 12,
+    paddingHorizontal: 11,
     paddingVertical: 6,
     borderRadius: 999,
-    marginBottom: 14,
   },
   statusDot: {
     width: 8,
     height: 8,
     borderRadius: 4,
-    marginRight: 8,
+    marginRight: 7,
   },
   engineText: {
     color: Colors.textSecondary,
     fontSize: 11,
     fontWeight: '700',
-    letterSpacing: 0.3,
+  },
+  permBadge: {
+    paddingHorizontal: 11,
+    paddingVertical: 6,
+    borderRadius: 999,
+    borderWidth: 1,
+  },
+  permBadgeOk: {
+    backgroundColor: Colors.emeraldSoft,
+    borderColor: Colors.emerald,
+  },
+  permBadgeWarn: {
+    backgroundColor: Colors.amberSoft,
+    borderColor: Colors.amber,
+  },
+  permBadgeText: {
+    fontSize: 11,
+    fontWeight: '800',
   },
   heroCard: {
     backgroundColor: Colors.surface,
     borderRadius: 20,
     borderWidth: 1,
     borderColor: Colors.border,
-    paddingVertical: 24,
+    paddingVertical: 22,
     paddingHorizontal: 18,
     alignItems: 'center',
     marginBottom: 14,
@@ -450,40 +852,77 @@ const styles = StyleSheet.create({
     fontSize: 40,
     fontWeight: '800',
     fontVariant: ['tabular-nums'],
-    marginVertical: 8,
+    marginVertical: 6,
   },
   recordOuterRing: {
-    width: 88,
-    height: 88,
-    borderRadius: 44,
+    width: 86,
+    height: 86,
+    borderRadius: 43,
     borderWidth: 4,
     borderColor: Colors.textPrimary,
     alignItems: 'center',
     justifyContent: 'center',
-    marginVertical: 10,
-  },
-  recordOuterRingActive: {
-    borderColor: Colors.recordRed,
-    backgroundColor: Colors.recordRedSoft,
+    marginVertical: 8,
   },
   recordInnerCore: {
-    width: 66,
-    height: 66,
-    borderRadius: 33,
+    width: 64,
+    height: 64,
+    borderRadius: 32,
     backgroundColor: Colors.recordRed,
   },
-  recordInnerStop: {
-    width: 34,
-    height: 34,
-    borderRadius: 8,
+  quickLaunchRow: {
+    flexDirection: 'row',
+    gap: 10,
+    marginTop: 8,
+    marginBottom: 4,
+  },
+  quickChipBtn: {
+    backgroundColor: Colors.surfaceElevated,
+    borderWidth: 1,
+    borderColor: Colors.border,
+    paddingHorizontal: 13,
+    paddingVertical: 8,
+    borderRadius: 999,
+  },
+  quickChipText: {
+    color: Colors.textPrimary,
+    fontSize: 11,
+    fontWeight: '800',
+  },
+  liveTransportRow: {
+    flexDirection: 'row',
+    gap: 12,
+    marginVertical: 14,
+  },
+  transportActionBtn: {
+    paddingVertical: 13,
+    paddingHorizontal: 22,
+    borderRadius: 14,
+    minWidth: 128,
+    alignItems: 'center',
+  },
+  pauseBtn: {
+    backgroundColor: Colors.surfaceElevated,
+    borderWidth: 1.5,
+    borderColor: Colors.amber,
+  },
+  resumeBtn: {
+    backgroundColor: Colors.emerald,
+  },
+  stopBtn: {
     backgroundColor: Colors.recordRed,
+  },
+  transportActionText: {
+    color: Colors.textPrimary,
+    fontSize: 14,
+    fontWeight: '800',
   },
   recordHint: {
     color: Colors.textSecondary,
-    fontSize: 12,
+    fontSize: 11,
     textAlign: 'center',
     marginTop: 6,
-    lineHeight: 17,
+    lineHeight: 16,
   },
   iosBroadcastBtn: {
     marginTop: 14,
@@ -507,11 +946,43 @@ const styles = StyleSheet.create({
     padding: 16,
     marginBottom: 14,
   },
+  cardHeaderBetween: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    marginBottom: 8,
+  },
   sectionTitle: {
     color: Colors.textPrimary,
     fontSize: 14,
     fontWeight: '800',
-    marginBottom: 12,
+    marginBottom: 8,
+  },
+  miniStatusTag: {
+    fontSize: 11,
+    fontWeight: '700',
+    marginBottom: 8,
+  },
+  widgetPinBtn: {
+    marginTop: 12,
+    backgroundColor: Colors.cyanSoft,
+    borderWidth: 1,
+    borderColor: Colors.cyan,
+    borderRadius: 12,
+    paddingVertical: 11,
+    paddingHorizontal: 14,
+    alignItems: 'center',
+  },
+  widgetPinTitle: {
+    color: Colors.cyan,
+    fontSize: 12,
+    fontWeight: '800',
+  },
+  widgetPinSub: {
+    color: Colors.textSecondary,
+    fontSize: 10,
+    marginTop: 3,
+    textAlign: 'center',
   },
   subLabel: {
     color: Colors.textSecondary,
@@ -522,7 +993,7 @@ const styles = StyleSheet.create({
   pillRow: {
     flexDirection: 'row',
     gap: 8,
-    marginBottom: 14,
+    marginBottom: 12,
   },
   optionPill: {
     flex: 1,
@@ -561,6 +1032,7 @@ const styles = StyleSheet.create({
     color: Colors.textMuted,
     fontSize: 11,
     marginTop: 2,
+    lineHeight: 15,
   },
   bottomActions: {
     gap: 10,

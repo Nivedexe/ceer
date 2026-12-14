@@ -1,5 +1,6 @@
 export type CaptureFps = 30 | 60 | 120;
 export type CaptureResolution = '720p' | '1080p' | 'native';
+export type CountdownSeconds = 0 | 3 | 5;
 
 export interface RecordingConfig {
   fps: CaptureFps;
@@ -7,10 +8,17 @@ export interface RecordingConfig {
   recordSystemAudio: boolean;
   recordMicrophone: boolean;
   bitrateMbps: number;
+  countdownSec?: CountdownSeconds;
+  autoMinimizeOnStart?: boolean;
+  hideOverlayDuringRecord?: boolean;
+  shakeToStop?: boolean;
 }
 
 export interface RecordingStatus {
   isRecording: boolean;
+  isPaused?: boolean;
+  isCountdown?: boolean;
+  countdownRemaining?: number;
   durationMs: number;
   outputUri?: string;
   fps?: number;

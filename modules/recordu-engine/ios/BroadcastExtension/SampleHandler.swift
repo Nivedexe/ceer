@@ -12,6 +12,9 @@ final class SampleHandler: RPBroadcastSampleHandler {
   private var micAudioInput: AVAssetWriterInput?
   private var sessionStarted = false
   private var relativeOutputPath: String?
+  private var isBroadcastPaused = false
+  private var pauseStartedAt: Date?
+  private var totalPausedSec: Double = 0.0
 
   override func broadcastStarted(withSetupInfo setupInfo: [String: NSObject]?) {
     guard
@@ -83,11 +86,24 @@ final class SampleHandler: RPBroadcastSampleHandler {
     }
   }
 
+  override func broadcastPaused() {
+    isBroadcastPaused = true
+    pauseStartedAt = Date()
+  }
+
+  override func broadcastResumed() {
+    if let pStart = pauseStartedAt {
+      totalPausedSec += max(0.0, Date().timeIntervalSince(pStart))
+    }
+    pauseStartedAt = nil
+    isBroadcastPaused = false
+  }
+
   override func processSampleBuffer(
     _ sampleBuffer: CMSampleBuffer,
     with sampleBufferType: RPSampleBufferType
   ) {
-    guard CMSampleBufferDataIsReady(sampleBuffer), let writer = assetWriter else { return }
+    guard !isBroadcastPaused, CMSampleBufferDataIsReady(sampleBuffer), let writer = assetWriter else { return }
 
     if writer.status == .unknown && sampleBufferType == .video {
       writer.startWriting()

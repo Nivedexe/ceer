@@ -18,7 +18,7 @@ Pod::Spec.new do |s|
   s.static_framework = true
 
   s.dependency 'ExpoModulesCore'
-  s.frameworks = 'AVFoundation', 'ReplayKit', 'Metal', 'CoreVideo', 'CoreMedia', 'UIKit'
+  s.frameworks = 'AVFoundation', 'ReplayKit', 'Metal', 'CoreVideo', 'CoreMedia', 'UIKit', 'UserNotifications'
 
   # Main module sources (BroadcastExtension is compiled in its own iOS App Extension target)
   s.source_files = "Module/**/*.{h,m,swift}"
