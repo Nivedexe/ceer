@@ -1,9 +1,8 @@
 name: RECORDu Mobile Native Builds (Android & iOS)
 
+# Manual-only: run from the GitHub "Actions" tab when you want a cloud build.
+# (Automatic runs on every push were disabled to stop failure e-mails.)
 on:
-  push:
-    branches: [main]
-  pull_request:
   workflow_dispatch:
 
 jobs:
