@@ -1,0 +1,10 @@
+{
+  "java.import.exclusions": [
+    "**/node_modules/**",
+    "**/modules/**/android/.gradle/**",
+    "**/modules/**/android/build/**"
+  ],
+  "gradle.nestedProjects": [
+    "android"
+  ]
+}

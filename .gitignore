@@ -36,6 +36,12 @@ yarn-error.*
 # typescript
 *.tsbuildinfo
 
-# generated native folders
+# generated native folders & module build caches
 /ios
 /android
+.gradle/
+modules/**/android/.gradle/
+modules/**/android/build/
+modules/**/android/.project
+modules/**/android/.classpath
+modules/**/android/.settings/

@@ -1,0 +1,31 @@
+// Local Expo module: built as the `:recordu-engine` subproject from the root `./android` project.
+// Guarding standalone root evaluation prevents IDE Gradle servers (Buildship) from failing
+// when inspecting `modules/recordu-engine/android/build.gradle` outside `android/settings.gradle`.
+if (project == rootProject) {
+  return
+}
+
+apply plugin: 'com.android.library'
+apply plugin: 'expo-module-gradle-plugin'
+
+group = 'com.recordu.engine'
+version = '1.0.0'
+
+expoModule {
+  canBePublished false
+}
+
+android {
+  namespace "com.recordu.engine"
+}
+
+dependencies {
+  implementation 'com.facebook.react:react-android'
+  implementation 'androidx.core:core-ktx:1.15.0'
+
+  def androidxMedia3Version = "1.9.1"
+  implementation "androidx.media3:media3-common:${androidxMedia3Version}"
+  implementation "androidx.media3:media3-effect:${androidxMedia3Version}"
+  implementation "androidx.media3:media3-transformer:${androidxMedia3Version}"
+  implementation "androidx.media3:media3-muxer:${androidxMedia3Version}"
+}

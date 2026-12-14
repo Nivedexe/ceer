@@ -1,0 +1,7 @@
+{
+  "name": "recordu-engine",
+  "version": "1.0.0",
+  "description": "Zero-copy GPU Screen Recorder and Media3 / AVFoundation+Metal Video Compositor for RECORDu",
+  "main": "index.ts",
+  "types": "index.ts"
+}
