@@ -37,13 +37,13 @@ jobs:
       - uses: android-actions/setup-android@v3
       - run: npm ci
       - run: npx expo prebuild --platform android --clean
-      - name: Build Debug APK
+      - name: Build Standalone Release APK
         working-directory: android
-        run: ./gradlew assembleDebug --no-daemon
+        run: ./gradlew assembleRelease --no-daemon
       - uses: actions/upload-artifact@v4
         with:
-          name: recordu-android-debug-apk
-          path: android/app/build/outputs/apk/debug/*.apk
+          name: recordu-android-standalone-apk
+          path: android/app/build/outputs/apk/release/*.apk
 
   ios-simulator-build:
     name: iOS GPU App (ReplayKit + AVFoundation + Metal)

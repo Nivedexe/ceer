@@ -1,5 +1,6 @@
 const {
   withAndroidManifest,
+  withAppBuildGradle,
   withInfoPlist,
   withEntitlementsPlist,
 } = require('expo/config-plugins');
@@ -56,6 +57,21 @@ function withRecorduAndroid(config) {
   });
 }
 
+function withStandaloneAndroidBundle(config) {
+  return withAppBuildGradle(config, (modConfig) => {
+    if (
+      modConfig.modResults.language === 'groovy' &&
+      !modConfig.modResults.contents.includes('debuggableVariants = []')
+    ) {
+      modConfig.modResults.contents = modConfig.modResults.contents.replace(
+        /bundleCommand\s*=\s*"export:embed"/,
+        'bundleCommand = "export:embed"\n    // Embed Hermes JS bundle in all APK variants so standalone phone installs work offline without Metro\n    debuggableVariants = []'
+      );
+    }
+    return modConfig;
+  });
+}
+
 function withRecorduIOS(config) {
   config = withInfoPlist(config, (modConfig) => {
     const plist = modConfig.modResults;
@@ -93,6 +109,7 @@ function withRecorduIOS(config) {
 
 module.exports = function withRecorduNative(config) {
   config = withRecorduAndroid(config);
+  config = withStandaloneAndroidBundle(config);
   config = withRecorduIOS(config);
   return config;
 };

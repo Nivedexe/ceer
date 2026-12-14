@@ -28,6 +28,7 @@
     "web": "expo start --web",
     "test": "node --test src/__tests__/timelineEngine.test.ts",
     "typecheck": "tsc --noEmit",
+    "lint": "expo lint",
     "lint": "expo lint"
   },
   "expo": {
